@@ -10,3 +10,8 @@ __pycache__/
 
 # Airflow logs
 airflow/logs/
+
+# PySpark practice outputs
+data/spark_output/
+data/test_output/
+test_spark_write.py
