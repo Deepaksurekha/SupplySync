@@ -1,45 +1,55 @@
-import pandas as pd
-from pathlib import Path
 
-# Define source and Bronze locations
-source_path = Path("data/source")
-bronze_path = Path("data/bronze")
+from pyspark.sql import SparkSession
+from src.transformations.spark_session import get_spark_session
 
-# Create Bronze folder if it doesn't exist
-bronze_path.mkdir(parents=True, exist_ok=True)
+# Create Spark Session
+spark = get_spark_session()
 
-# List of source files
-files = [
-    "supplier.csv",
-    "procurement.csv",
-    "inventory.csv",
-    "shipment.csv"
+# Source and Bronze paths
+source_path = "data/source/"
+bronze_path = "data/bronze/"
+
+# Source datasets
+datasets = [
+    "supplier",
+    "procurement",
+    "inventory",
+    "shipment"
 ]
 
-# Read and store each source file in Bronze
-for file in files:
+# Read and write each dataset
+for dataset in datasets:
 
-    source_file = source_path / file
-    bronze_file = bronze_path / file
+    print(f"\nProcessing {dataset} dataset...")
 
-    df = pd.read_csv(source_file)
+    df = spark.read \
+        .option("header", True) \
+        .option("inferSchema", True) \
+        .csv(f"{source_path}{dataset}.csv")
 
-    df.to_csv(bronze_file, index=False)
+    print("Source row count:", df.count())
 
-    print(f"{file} successfully stored in Bronze")
+    df.write \
+        .mode("overwrite") \
+        .parquet(f"{bronze_path}{dataset}")
 
-    # Verify source and Bronze record counts
+    print(f"{dataset} successfully stored in Bronze layer!")
 
-for file in files:
+# Bronze Layer Validation
 
-    source_df = pd.read_csv(source_path / file)
-    bronze_df = pd.read_csv(bronze_path / file)
+print("\n========== BRONZE VALIDATION ==========")
 
-    print(f"\n{file}")
-    print("Source rows:", len(source_df))
-    print("Bronze rows:", len(bronze_df))
+for dataset in datasets:
 
-    if len(source_df) == len(bronze_df):
-        print("Status: MATCHED")
-    else:
-        print("Status: NOT MATCHED")
+    bronze_df = spark.read.parquet(f"{bronze_path}{dataset}")
+
+    print(f"\nDataset: {dataset}")
+    print("Bronze row count:", bronze_df.count())
+    print("Columns:", bronze_df.columns)
+    bronze_df.printSchema()
+
+print("\nBronze validation completed!")
+
+spark.stop()
+
+print("\nAll datasets ingested successfully!")

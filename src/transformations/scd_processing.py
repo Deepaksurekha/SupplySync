@@ -1,103 +1,75 @@
-import pandas as pd
-from pathlib import Path
 
-# Load Silver Supplier data
-silver_path = Path("data/silver")
+from pyspark.sql import functions as F
+from delta.tables import DeltaTable
 
-supplier = pd.read_csv(silver_path / "supplier.csv")
+from src.transformations.spark_session import get_spark_session
 
-# Create a working copy
-supplier_scd = supplier.copy()
+spark = get_spark_session()
 
-print("Original Supplier Details:")
-print(supplier_scd[supplier_scd["supplier_id"] == "SUP00001"])
+# ==================================
+# 1. READ SILVER SUPPLIER DATA
+# ==================================
 
+silver_path = "data/silver/supplier"
+delta_path = "data/delta/supplier"
 
+supplier_df = spark.read.parquet(silver_path)
 
-# SCD Type 1 - Update supplier location
-supplier_id = "SUP00001"
+# ==================================
+# 2. INITIALIZE DELTA TABLE
+# ==================================
 
-supplier_scd.loc[
-    supplier_scd["supplier_id"] == supplier_id,
-    "location"
-] = "Mumbai, Maharashtra"
+if not DeltaTable.isDeltaTable(spark, delta_path):
 
-print("\nUpdated Supplier Details:")
-print(supplier_scd[supplier_scd["supplier_id"] == supplier_id])
+    supplier_df.write.format("delta").mode("overwrite").save(delta_path)
 
-# Verify updated location
-updated_location = supplier_scd.loc[
-    supplier_scd["supplier_id"] == supplier_id,
-    "location"
-].iloc[0]
+    print("Supplier Delta table created.")
 
-print("\nVerification:", updated_location == "Mumbai, Maharashtra")
+else:
+    print("Supplier Delta table already exists.")
 
+# ==================================
+# 3. CREATE SOURCE UPDATE
+# ==================================
 
-
-# SCD Type 2 - Preserve supplier history
-
-supplier_scd2 = supplier.copy()
-
-# Add historical tracking columns
-supplier_scd2["effective_start_date"] = "2026-01-01"
-supplier_scd2["effective_end_date"] = pd.NaT
-supplier_scd2["is_current"] = True
-
-print("\nBefore SCD Type 2:")
-print(supplier_scd2[
-    supplier_scd2["supplier_id"] == "SUP00001"
-])
-
-# Expire the old supplier record
-supplier_id = "SUP00001"
-
-supplier_scd2.loc[
-    supplier_scd2["supplier_id"] == supplier_id,
-    "effective_end_date"
-] = "2026-12-28"
-
-supplier_scd2.loc[
-    supplier_scd2["supplier_id"] == supplier_id,
-    "is_current"
-] = False
-
-print("\nAfter Expiring Old Record:")
-print(supplier_scd2[
-    supplier_scd2["supplier_id"] == supplier_id
-])
-
-
-# Insert new supplier record
-new_record = supplier_scd2[
-    supplier_scd2["supplier_id"] == supplier_id
-].iloc[0].copy()
-
-new_record["location"] = "Mumbai, Maharashtra"
-new_record["effective_start_date"] = "2026-12-28"
-new_record["effective_end_date"] = pd.NaT
-new_record["is_current"] = True
-
-supplier_scd2 = pd.concat(
-    [supplier_scd2, new_record.to_frame().T],
-    ignore_index=True
+updates_df = spark.createDataFrame(
+    [
+        ("SUP00001", "Supplier 1", "Mumbai", 4.5, "Active")
+    ],
+    [
+        "supplier_id",
+        "supplier_name",
+        "location",
+        "supplier_rating",
+        "status"
+    ]
 )
 
-print("\nFinal SCD Type 2 Records:")
-print(supplier_scd2[
-    supplier_scd2["supplier_id"] == supplier_id
-].to_string(index=False))
+# ==================================
+# 4. APPLY SCD TYPE 1
+# ==================================
 
+delta_table = DeltaTable.forPath(spark, delta_path)
 
-# Validate SCD Type 2
-supplier_history = supplier_scd2[
-    supplier_scd2["supplier_id"] == supplier_id
-]
+delta_table.alias("target").merge(
+    updates_df.alias("source"),
+    "target.supplier_id = source.supplier_id"
+).whenMatchedUpdateAll(
+).whenNotMatchedInsertAll(
+).execute()
 
-print("\nSCD Type 2 Validation:")
-print("Total records:", len(supplier_history))
-print("Current records:", supplier_history["is_current"].sum())
-print(
-    "Historical records:",
-    (supplier_history["is_current"] == False).sum()
-)
+print("SCD TYPE 1 COMPLETED")
+
+# ==================================
+# 5. VALIDATE UPDATED RECORD
+# ==================================
+
+result_df = spark.read.format("delta").load(delta_path)
+
+result_df.filter(
+    F.col("supplier_id") == "SUP00001"
+).show(truncate=False)
+
+print("Total supplier records:", result_df.count())
+
+spark.stop()

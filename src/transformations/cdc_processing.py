@@ -1,177 +1,302 @@
-import pandas as pd
-from pathlib import Path
 
-# Define Silver data path
-silver_path = Path("data/silver")
+from pyspark.sql import functions as F
+from pyspark.sql.types import TimestampType
+from delta.tables import DeltaTable
 
-# Load existing procurement data
-procurement = pd.read_csv(
-    silver_path / "procurement.csv"
+from src.transformations.spark_session import get_spark_session
+
+
+# 1. Create Spark session
+spark = get_spark_session()
+
+silver_path = "data/silver/procurement"
+delta_path = "data/delta/procurement"
+
+
+# 2. Read Silver procurement data
+procurement_df = spark.read.parquet(silver_path)
+
+print("Silver records:", procurement_df.count())
+
+
+# 3. Add CDC tracking columns
+procurement_cdc = (
+    procurement_df
+    .withColumn("last_updated", F.current_timestamp())
+    .withColumn("is_deleted", F.lit(False))
 )
 
-# Create a working copy
-procurement_cdc = procurement.copy()
 
-# Create change tracking column
-from datetime import datetime
+# 4. Convert Silver Parquet data into Delta format
+if not DeltaTable.isDeltaTable(spark, delta_path):
 
-procurement_cdc["last_updated"] = pd.NaT
+    procurement_cdc.write \
+        .format("delta") \
+        .mode("overwrite") \
+        .save(delta_path)
 
-print("CDC environment prepared successfully!")
+    print("Delta procurement table created successfully!")
 
-print("Existing records:", len(procurement_cdc))
-print("Columns:", procurement_cdc.columns.tolist())
+else:
+    print("Delta procurement table already exists.")
 
 
-# CDC INSERT OPERATION
+# 5. Read and validate Delta table
+delta_df = spark.read.format("delta").load(delta_path)
 
-new_record = pd.DataFrame([{
-    "purchase_order_id": "CDC_PO_001",
-    "supplier_id": "SUP00001",
-    "product_id": "PROD0001",
-    "quantity": 50,
-    "purchase_date": "2026-12-28",
-    "total_cost": 25000,
-    "last_updated": datetime.now()
-}])
+print("Delta records:", delta_df.count())
 
-# Insert new record into existing data
-procurement_cdc = pd.concat(
-    [procurement_cdc, new_record],
-    ignore_index=True
+delta_df.printSchema()
+
+delta_df.show(5, truncate=False)
+
+
+
+# ======================================
+# 6. CDC INSERT USING DELTA MERGE
+# ======================================
+
+from delta.tables import DeltaTable
+
+# New purchase order event
+insert_data = [
+    (
+        "CDC_PO_001",
+        "SUP00001",
+        "PRD000001",
+        50,
+        "2026-12-28",
+        25000.0
+    )
+]
+
+insert_columns = [
+    "purchase_order_id",
+    "supplier_id",
+    "product_id",
+    "quantity",
+    "purchase_date",
+    "total_cost"
+]
+
+insert_df = spark.createDataFrame(
+    insert_data,
+    insert_columns
 )
 
-print("\nINSERT OPERATION")
-print("Records after insertion:", len(procurement_cdc))
-print(procurement_cdc.tail(1))
+insert_df = (
+    insert_df
+    .withColumn("purchase_date", F.to_date("purchase_date"))
+    .withColumn("last_updated", F.current_timestamp())
+    .withColumn("is_deleted", F.lit(False))
+)
+
+# Access existing Delta table
+delta_table = DeltaTable.forPath(spark, delta_path)
+
+# Insert only if purchase order does not already exist
+(
+    delta_table.alias("target")
+    .merge(
+        insert_df.alias("source"),
+        "target.purchase_order_id = source.purchase_order_id"
+    )
+    .whenNotMatchedInsertAll()
+    .execute()
+)
+
+print("\nCDC INSERT COMPLETED")
+
+# Validate inserted record
+spark.read.format("delta").load(delta_path).filter(
+    F.col("purchase_order_id") == "CDC_PO_001"
+).show(truncate=False)
+
+print(
+    "Total Delta records:",
+    spark.read.format("delta").load(delta_path).count()
+)
 
 
-
-
-# CDC UPDATE OPERATION
-
-from datetime import datetime
+# ======================================
+# 7. CDC UPDATE USING DELTA MERGE
+# ======================================
 
 target_po_id = "PO00000218"
 
-# Get old quantity
-old_quantity = procurement_cdc.loc[
-    procurement_cdc["purchase_order_id"] == target_po_id,
-    "quantity"
-].iloc[0]
+# New updated purchase order data
+update_data = [
+    (
+        target_po_id,
+        177
+    )
+]
 
-# Update quantity
-procurement_cdc.loc[
-    procurement_cdc["purchase_order_id"] == target_po_id,
-    "quantity"
-] = old_quantity + 10
+update_df = spark.createDataFrame(
+    update_data,
+    ["purchase_order_id", "quantity"]
+)
 
-# Record update timestamp
-procurement_cdc.loc[
-    procurement_cdc["purchase_order_id"] == target_po_id,
+update_df = update_df.withColumn(
+    "last_updated",
+    F.current_timestamp()
+)
+
+# Access Delta table
+delta_table = DeltaTable.forPath(spark, delta_path)
+
+# Update matching purchase order
+(
+    delta_table.alias("target")
+    .merge(
+        update_df.alias("source"),
+        "target.purchase_order_id = source.purchase_order_id"
+    )
+    .whenMatchedUpdate(
+        set={
+            "quantity": "source.quantity",
+            "last_updated": "source.last_updated"
+        }
+    )
+    .execute()
+)
+
+print("\nCDC UPDATE COMPLETED")
+
+# Validate updated record
+spark.read.format("delta").load(delta_path).filter(
+    F.col("purchase_order_id") == target_po_id
+).select(
+    "purchase_order_id",
+    "quantity",
     "last_updated"
-] = datetime.now()
-
-print("\nUPDATED RECORD DETAILS")
-
-print(
-    procurement_cdc[
-        procurement_cdc["purchase_order_id"] == target_po_id
-    ]
-)
+).show(truncate=False)
 
 
 
-# WATERMARK-BASED INCREMENTAL LOADING
 
-watermark = pd.Timestamp("2026-12-28 11:07:51")
+# ======================================
+# 8. CDC SOFT DELETE USING DELTA MERGE
+# ======================================
 
-incremental_data = procurement_cdc[
-    procurement_cdc["last_updated"] > watermark
+delete_po_id = "PO00000218"
+
+# Create delete event
+delete_data = [
+    (delete_po_id,)
 ]
 
-print("\nWATERMARK INCREMENTAL LOADING")
-
-print("Previous watermark:", watermark)
-print("New or updated records:", len(incremental_data))
-
-print(
-    incremental_data[
-        ["purchase_order_id", "quantity", "last_updated"]
-    ]
+delete_df = spark.createDataFrame(
+    delete_data,
+    ["purchase_order_id"]
 )
 
-
-
-
-# CDC SOFT DELETE OPERATION
-
-target_po_id = "PO00000218"
-
-# Create deletion tracking column
-procurement_cdc["is_deleted"] = False
-
-# Mark the selected record as deleted
-procurement_cdc.loc[
-    procurement_cdc["purchase_order_id"] == target_po_id,
-    "is_deleted"
-] = True
-
-print("\nSOFT DELETE OPERATION")
-
-print(
-    procurement_cdc[
-        procurement_cdc["purchase_order_id"] == target_po_id
-    ]
+delete_df = delete_df.withColumn(
+    "last_updated",
+    F.current_timestamp()
 )
 
-print("Total records:", len(procurement_cdc))
+# Access Delta table
+delta_table = DeltaTable.forPath(spark, delta_path)
 
-print(
-    "Deleted records:",
-    procurement_cdc["is_deleted"].sum()
+# Mark matching record as deleted
+(
+    delta_table.alias("target")
+    .merge(
+        delete_df.alias("source"),
+        "target.purchase_order_id = source.purchase_order_id"
+    )
+    .whenMatchedUpdate(
+        set={
+            "is_deleted": "true",
+            "last_updated": "source.last_updated"
+        }
+    )
+    .execute()
 )
 
+print("\nCDC SOFT DELETE COMPLETED")
+
+# Validate deleted record
+spark.read.format("delta").load(delta_path).filter(
+    F.col("purchase_order_id") == delete_po_id
+).select(
+    "purchase_order_id",
+    "quantity",
+    "is_deleted",
+    "last_updated"
+).show(truncate=False)
 
 
-# FINAL CDC VALIDATION
 
-print("\nFINAL CDC VALIDATION")
 
-print("Total records:", len(procurement_cdc))
+# ======================================
+# 9. FINAL CDC VALIDATION
+# ======================================
 
-print(
-    "Duplicate purchase orders:",
-    procurement_cdc["purchase_order_id"].duplicated().sum()
+print("\n========== FINAL CDC VALIDATION ==========")
+
+# Read latest Delta table
+final_df = spark.read.format("delta").load(delta_path)
+
+# 1. Total records
+total_records = final_df.count()
+
+# 2. Active records
+active_records = final_df.filter(
+    F.col("is_deleted") == False
 )
 
-print(
-    "Inserted PO exists:",
-    (procurement_cdc["purchase_order_id"] == "CDC_PO_001").any()
+# 3. Deleted records
+deleted_records = final_df.filter(
+    F.col("is_deleted") == True
 )
 
-print(
-    "Deleted PO exists:",
-    (procurement_cdc["purchase_order_id"] == "PO00000218").any()
+# 4. Duplicate purchase orders
+duplicate_records = (
+    final_df
+    .groupBy("purchase_order_id")
+    .count()
+    .filter(F.col("count") > 1)
 )
 
+# Print validation results
+print("Total records:", total_records)
+print("Active records:", active_records.count())
+print("Deleted records:", deleted_records.count())
+print("Duplicate purchase orders:", duplicate_records.count())
+
+# 5. Validate inserted record
+print("\nINSERT VALIDATION")
+
+final_df.filter(
+    F.col("purchase_order_id") == "CDC_PO_001"
+).show(truncate=False)
+
+# 6. Validate updated and deleted record
+print("\nUPDATE AND DELETE VALIDATION")
+
+final_df.filter(
+    F.col("purchase_order_id") == "PO00000218"
+).show(truncate=False)
+
+
+# ======================================
+# 10. DELTA TABLE HISTORY
+# ======================================
+
+print("\nDELTA TABLE HISTORY")
+
+delta_table = DeltaTable.forPath(spark, delta_path)
+
+delta_table.history().select(
+    "version",
+    "timestamp",
+    "operation"
+).show(truncate=False)
 
 
 
-# ACTIVE AND DELETED RECORDS
 
-active_records = procurement_cdc[
-    procurement_cdc["is_deleted"] == False
-]
 
-deleted_records = procurement_cdc[
-    procurement_cdc["is_deleted"] == True
-]
-
-print("\nACTIVE AND DELETED RECORD SUMMARY")
-
-print("Active records:", len(active_records))
-print("Deleted records:", len(deleted_records))
-
-print("\nDeleted Purchase Orders:")
-print(deleted_records["purchase_order_id"])
+spark.stop()
