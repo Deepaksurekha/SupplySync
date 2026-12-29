@@ -15,3 +15,13 @@ airflow/logs/
 data/spark_output/
 data/test_output/
 test_spark_write.py
+
+airflow/.env
+airflow/config/
+airflow/logs/
+data/bronze/
+data/silver/
+data/gold/
+data/delta/
+data/test_delta/
+test_delta.py

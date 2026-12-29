@@ -8,6 +8,8 @@ def get_spark_session():
         SparkSession.builder
         .appName("SupplySync")
         .master("local[2]")
+        .config("spark.driver.host", "127.0.0.1")
+        .config("spark.driver.bindAddress", "127.0.0.1")
         .config(
             "spark.sql.extensions",
             "io.delta.sql.DeltaSparkSessionExtension"
@@ -19,7 +21,6 @@ def get_spark_session():
         .config("spark.sql.shuffle.partitions", "4")
     )
 
-    # Download and register Delta Lake JVM libraries
     spark = configure_spark_with_delta_pip(builder).getOrCreate()
 
     spark.sparkContext.setLogLevel("ERROR")
