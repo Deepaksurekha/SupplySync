@@ -1,5 +1,6 @@
 
 from pyspark.sql import functions as F
+from pyspark.sql.window import Window
 
 from src.transformations.spark_session import get_spark_session
 
@@ -29,7 +30,7 @@ def create_dim_product(spark):
     dim_product = dim_product.withColumn(
         "product_sk",
         F.row_number().over(
-            __import__("pyspark").sql.window.Window.orderBy("product_id")
+            Window.orderBy("product_id")
         )
     )
 

@@ -1,25 +1,33 @@
 
 from pyspark.sql import functions as F
-from pyspark.sql.types import TimestampType
 from delta.tables import DeltaTable
 
 from src.transformations.spark_session import get_spark_session
 
 
-# 1. Create Spark session
+# ======================================
+# 1. CREATE SPARK SESSION
+# ======================================
+
 spark = get_spark_session()
 
 silver_path = "data/silver/procurement"
 delta_path = "data/delta/procurement"
 
 
-# 2. Read Silver procurement data
+# ======================================
+# 2. READ SILVER PROCUREMENT DATA
+# ======================================
+
 procurement_df = spark.read.parquet(silver_path)
 
 print("Silver records:", procurement_df.count())
 
 
-# 3. Add CDC tracking columns
+# ======================================
+# 3. ADD CDC TRACKING COLUMNS
+# ======================================
+
 procurement_cdc = (
     procurement_df
     .withColumn("last_updated", F.current_timestamp())
@@ -27,7 +35,10 @@ procurement_cdc = (
 )
 
 
-# 4. Convert Silver Parquet data into Delta format
+# ======================================
+# 4. CREATE DELTA TABLE IF NOT EXISTS
+# ======================================
+
 if not DeltaTable.isDeltaTable(spark, delta_path):
 
     procurement_cdc.write \
@@ -41,24 +52,22 @@ else:
     print("Delta procurement table already exists.")
 
 
-# 5. Read and validate Delta table
+# ======================================
+# 5. READ AND VALIDATE DELTA TABLE
+# ======================================
+
 delta_df = spark.read.format("delta").load(delta_path)
 
 print("Delta records:", delta_df.count())
 
 delta_df.printSchema()
-
 delta_df.show(5, truncate=False)
-
 
 
 # ======================================
 # 6. CDC INSERT USING DELTA MERGE
 # ======================================
 
-from delta.tables import DeltaTable
-
-# New purchase order event
 insert_data = [
     (
         "CDC_PO_001",
@@ -91,10 +100,8 @@ insert_df = (
     .withColumn("is_deleted", F.lit(False))
 )
 
-# Access existing Delta table
 delta_table = DeltaTable.forPath(spark, delta_path)
 
-# Insert only if purchase order does not already exist
 (
     delta_table.alias("target")
     .merge(
@@ -107,15 +114,9 @@ delta_table = DeltaTable.forPath(spark, delta_path)
 
 print("\nCDC INSERT COMPLETED")
 
-# Validate inserted record
 spark.read.format("delta").load(delta_path).filter(
     F.col("purchase_order_id") == "CDC_PO_001"
 ).show(truncate=False)
-
-print(
-    "Total Delta records:",
-    spark.read.format("delta").load(delta_path).count()
-)
 
 
 # ======================================
@@ -124,12 +125,8 @@ print(
 
 target_po_id = "PO00000218"
 
-# New updated purchase order data
 update_data = [
-    (
-        target_po_id,
-        177
-    )
+    (target_po_id, 177)
 ]
 
 update_df = spark.createDataFrame(
@@ -142,10 +139,8 @@ update_df = update_df.withColumn(
     F.current_timestamp()
 )
 
-# Access Delta table
 delta_table = DeltaTable.forPath(spark, delta_path)
 
-# Update matching purchase order
 (
     delta_table.alias("target")
     .merge(
@@ -153,6 +148,7 @@ delta_table = DeltaTable.forPath(spark, delta_path)
         "target.purchase_order_id = source.purchase_order_id"
     )
     .whenMatchedUpdate(
+        condition="target.quantity <> source.quantity",
         set={
             "quantity": "source.quantity",
             "last_updated": "source.last_updated"
@@ -163,7 +159,6 @@ delta_table = DeltaTable.forPath(spark, delta_path)
 
 print("\nCDC UPDATE COMPLETED")
 
-# Validate updated record
 spark.read.format("delta").load(delta_path).filter(
     F.col("purchase_order_id") == target_po_id
 ).select(
@@ -173,15 +168,12 @@ spark.read.format("delta").load(delta_path).filter(
 ).show(truncate=False)
 
 
-
-
 # ======================================
 # 8. CDC SOFT DELETE USING DELTA MERGE
 # ======================================
 
 delete_po_id = "PO00000218"
 
-# Create delete event
 delete_data = [
     (delete_po_id,)
 ]
@@ -196,10 +188,8 @@ delete_df = delete_df.withColumn(
     F.current_timestamp()
 )
 
-# Access Delta table
 delta_table = DeltaTable.forPath(spark, delta_path)
 
-# Mark matching record as deleted
 (
     delta_table.alias("target")
     .merge(
@@ -207,6 +197,7 @@ delta_table = DeltaTable.forPath(spark, delta_path)
         "target.purchase_order_id = source.purchase_order_id"
     )
     .whenMatchedUpdate(
+        condition="target.is_deleted = false",
         set={
             "is_deleted": "true",
             "last_updated": "source.last_updated"
@@ -217,7 +208,6 @@ delta_table = DeltaTable.forPath(spark, delta_path)
 
 print("\nCDC SOFT DELETE COMPLETED")
 
-# Validate deleted record
 spark.read.format("delta").load(delta_path).filter(
     F.col("purchase_order_id") == delete_po_id
 ).select(
@@ -228,31 +218,24 @@ spark.read.format("delta").load(delta_path).filter(
 ).show(truncate=False)
 
 
-
-
 # ======================================
 # 9. FINAL CDC VALIDATION
 # ======================================
 
 print("\n========== FINAL CDC VALIDATION ==========")
 
-# Read latest Delta table
 final_df = spark.read.format("delta").load(delta_path)
 
-# 1. Total records
 total_records = final_df.count()
 
-# 2. Active records
 active_records = final_df.filter(
     F.col("is_deleted") == False
 )
 
-# 3. Deleted records
 deleted_records = final_df.filter(
     F.col("is_deleted") == True
 )
 
-# 4. Duplicate purchase orders
 duplicate_records = (
     final_df
     .groupBy("purchase_order_id")
@@ -260,20 +243,19 @@ duplicate_records = (
     .filter(F.col("count") > 1)
 )
 
-# Print validation results
 print("Total records:", total_records)
 print("Active records:", active_records.count())
 print("Deleted records:", deleted_records.count())
 print("Duplicate purchase orders:", duplicate_records.count())
 
-# 5. Validate inserted record
+
 print("\nINSERT VALIDATION")
 
 final_df.filter(
     F.col("purchase_order_id") == "CDC_PO_001"
 ).show(truncate=False)
 
-# 6. Validate updated and deleted record
+
 print("\nUPDATE AND DELETE VALIDATION")
 
 final_df.filter(
@@ -296,7 +278,10 @@ delta_table.history().select(
 ).show(truncate=False)
 
 
-
-
+# ======================================
+# 11. STOP SPARK SESSION
+# ======================================
 
 spark.stop()
+
+print("\nCDC PROCESSING COMPLETED SUCCESSFULLY!")

@@ -1,4 +1,3 @@
-
 from pyspark.sql import functions as F
 
 from src.transformations.spark_session import get_spark_session
@@ -44,8 +43,10 @@ def create_fact_inventory(spark):
 
     # Join inventory with date dimension
     fact = fact.join(
-        dim_date.select("date_key"),
-        fact.last_updated_date_key == dim_date.date_key,
+        dim_date.select(
+            F.col("date_key").alias("dim_date_key")
+        ),
+        fact.last_updated_date_key == F.col("dim_date_key"),
         how="left"
     )
 
@@ -66,7 +67,6 @@ def create_fact_inventory(spark):
 
     # Validation
     print("Fact Inventory Created Successfully")
-
     print("Total records:", fact.count())
 
     print(

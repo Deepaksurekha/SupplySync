@@ -9,10 +9,16 @@ def process_scd_type2(spark):
     silver_path = "data/silver/supplier"
     delta_path = "data/delta/supplier_scd2"
 
-    # 1. Read Silver supplier data
+    # ======================================
+    # 1. READ SILVER SUPPLIER DATA
+    # ======================================
+
     supplier_df = spark.read.parquet(silver_path)
 
-    # 2. Create initial SCD Type 2 table if it does not exist
+    # ======================================
+    # 2. CREATE INITIAL SCD TYPE 2 TABLE
+    # ======================================
+
     if not DeltaTable.isDeltaTable(spark, delta_path):
 
         initial_df = (
@@ -32,10 +38,19 @@ def process_scd_type2(spark):
 
         print("Initial SCD Type 2 table created.")
 
-    # 3. Get Delta table
+    else:
+        print("SCD Type 2 table already exists.")
+
+    # ======================================
+    # 3. GET DELTA TABLE
+    # ======================================
+
     delta_table = DeltaTable.forPath(spark, delta_path)
 
-    # 4. Correct initial history start date
+    # ======================================
+    # 4. CORRECT INITIAL HISTORY START DATE
+    # ======================================
+
     delta_table.update(
         condition="effective_start_date = DATE '2026-01-01'",
         set={
@@ -44,28 +59,42 @@ def process_scd_type2(spark):
         }
     )
 
-    print("Supplier history start date updated.")
+    print("Supplier history start date checked.")
 
-    # 5. Get actual supplier details
+    # ======================================
+    # 5. GET SUPPLIER DETAILS
+    # ======================================
+
     supplier = (
         supplier_df
         .filter(F.col("supplier_id") == "SUP00001")
         .first()
     )
 
-    # 6. Create updated supplier record
+    if supplier is None:
+        raise ValueError("SUP00001 not found in Silver supplier data.")
+
+    # ======================================
+    # 6. CREATE UPDATED SUPPLIER RECORD
+    # ======================================
+
     updates_df = spark.createDataFrame(
-        [(
-            supplier["supplier_id"],
-            supplier["supplier_name"],
-            "Mumbai, Maharashtra",
-            supplier["supplier_rating"],
-            supplier["status"]
-        )],
+        [
+            (
+                supplier["supplier_id"],
+                supplier["supplier_name"],
+                "Mumbai, Maharashtra",
+                supplier["supplier_rating"],
+                supplier["status"]
+            )
+        ],
         supplier_df.schema
     )
 
-    # 7. Check current supplier location
+    # ======================================
+    # 7. CHECK CURRENT SUPPLIER LOCATION
+    # ======================================
+
     current_df = (
         spark.read.format("delta")
         .load(delta_path)
@@ -73,11 +102,22 @@ def process_scd_type2(spark):
         .filter(F.col("is_current") == True)
     )
 
-    old_location = current_df.select("location").first()
+    current_count = current_df.count()
 
-    if old_location and old_location["location"] != "Mumbai, Maharashtra":
+    if current_count != 1:
+        raise ValueError(
+            f"Expected exactly one current record for SUP00001, "
+            f"found {current_count}."
+        )
 
-        # 8. Expire old supplier record
+    old_location = current_df.select("location").first()["location"]
+
+    if old_location != "Mumbai, Maharashtra":
+
+        # ======================================
+        # 8. EXPIRE OLD SUPPLIER RECORD
+        # ======================================
+
         delta_table.update(
             condition=(
                 "supplier_id = 'SUP00001' AND is_current = true"
@@ -89,7 +129,10 @@ def process_scd_type2(spark):
             }
         )
 
-        # 9. Insert new supplier record
+        # ======================================
+        # 9. INSERT NEW SUPPLIER RECORD
+        # ======================================
+
         new_record = (
             updates_df
             .withColumn(
@@ -103,18 +146,25 @@ def process_scd_type2(spark):
             .withColumn("is_current", F.lit(True))
         )
 
-        new_record.write.format("delta").mode("append").save(delta_path)
+        new_record.write \
+            .format("delta") \
+            .mode("append") \
+            .save(delta_path)
 
         print("Old supplier record expired.")
         print("New supplier record inserted.")
 
     else:
         print("No location change detected.")
+        print("Existing current record retained.")
 
-    # 10. Validation
+    # ======================================
+    # 10. FINAL VALIDATION
+    # ======================================
+
     result_df = spark.read.format("delta").load(delta_path)
 
-    print("\nSCD TYPE 2 VALIDATION")
+    print("\n========== SCD TYPE 2 VALIDATION ==========")
 
     result_df.filter(
         F.col("supplier_id") == "SUP00001"
@@ -132,11 +182,31 @@ def process_scd_type2(spark):
         result_df.filter(F.col("is_current") == False).count()
     )
 
+    # Validate current-record uniqueness
+    duplicate_current = (
+        result_df
+        .filter(F.col("is_current") == True)
+        .groupBy("supplier_id")
+        .count()
+        .filter(F.col("count") > 1)
+    )
+
+    print(
+        "Suppliers with multiple current records:",
+        duplicate_current.count()
+    )
+
+
+# ======================================
+# 11. MAIN EXECUTION
+# ======================================
 
 if __name__ == "__main__":
 
     spark = get_spark_session()
 
-    process_scd_type2(spark)
+    try:
+        process_scd_type2(spark)
 
-    spark.stop()
+    finally:
+        spark.stop()
